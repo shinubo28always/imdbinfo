@@ -289,7 +289,8 @@ HEADERS = {
     "cache-control": "no-cache",
     "pragma": "no-cache",
     "priority": "u=0, i",
-    "sec-ch-ua": '"Not(A:Brand";v="8", "Chromium";v="144", "Google Chrome";v="144"',
+    "accept-language": "en-US,en;q=0.9",
+    "sec-ch-ua": '"Not(A:Brand";v="8", "Chromium";v="145", "Google Chrome";v="145"',
     "sec-ch-ua-mobile": "?0",
     "sec-ch-ua-platform": '"macOS"',
     "sec-fetch-dest": "document",
@@ -340,6 +341,27 @@ def request_handler(url: str) -> Any:
             "WAF solver failed, response will be evaluated upstream: %s", waf_exc
         )
         _delete_waf_cookie_file()
+
+    # Fallback: retry once with clean curl_cffi Chrome impersonation (no stale
+    # custom sec-ch-ua / user-agent headers that can trigger HTTP 405 on AWS WAF)
+    if resp.status_code == 405:
+        try:
+            logger.debug("Retrying %s with clean curl_cffi impersonation", url)
+            fallback_resp = curl_requests.get(url, impersonate=IMPERSONATE)
+            if fallback_resp.status_code == 200:
+                return fallback_resp
+            if fallback_resp.status_code == 202:
+                waf_cookies = get_cookies(fallback_resp.text, USER_AGENT)
+                _save_waf_cookies(waf_cookies)
+                retry_resp = curl_requests.get(
+                    url, cookies=waf_cookies, impersonate=IMPERSONATE
+                )
+                if retry_resp.status_code == 200:
+                    return retry_resp
+                _delete_waf_cookie_file()
+                return retry_resp
+        except Exception as fb_exc:
+            logger.debug("Clean curl_cffi fallback failed for %s: %s", url, fb_exc)
 
     return resp
 
@@ -423,7 +445,8 @@ def get_movie(imdb_id: str, locale: Optional[str] = None) -> Optional[MovieDetai
     ```
     """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    url = f"https://www.imdb.com/{lang}/title/tt{imdb_id}/reference"
+    lang_prefix = f"/{lang}" if lang else ""
+    url = f"https://www.imdb.com{lang_prefix}/title/tt{imdb_id}/reference"
     logger.info("Fetching movie %s", imdb_id)
     raw_json = request_json_url(url)
     movie = parse_json_movie(raw_json)
@@ -471,7 +494,8 @@ def get_awards(imdb_id: str, locale: Optional[str] = None) -> List[Award]:
     ```
     """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    url = f"https://www.imdb.com/{lang}/title/tt{imdb_id}/awards/"
+    lang_prefix = f"/{lang}" if lang else ""
+    url = f"https://www.imdb.com{lang_prefix}/title/tt{imdb_id}/awards/"
     logger.info("Fetching awards for movie %s", imdb_id)
     raw_json = request_json_url(url)
     awards = parse_json_awards(raw_json)
@@ -702,7 +726,8 @@ def get_name(person_id: str, locale: Optional[str] = None) -> Optional[PersonDet
     ```
     """
     person_id, lang = normalize_imdb_id(person_id, locale)
-    url = f"https://www.imdb.com/{lang}/name/nm{person_id}/"
+    lang_prefix = f"/{lang}" if lang else ""
+    url = f"https://www.imdb.com{lang_prefix}/name/nm{person_id}/"
     logger.info("Fetching person %s", person_id)
     raw_json = request_json_url(url)
     person = parse_json_person_detail(raw_json)
@@ -755,7 +780,8 @@ def get_season_episodes(
     ```
     """
     imdb_id, lang = normalize_imdb_id(imdb_id, locale)
-    url = f"https://www.imdb.com/{lang}/title/tt{imdb_id}/episodes/?season={season}"
+    lang_prefix = f"/{lang}" if lang else ""
+    url = f"https://www.imdb.com{lang_prefix}/title/tt{imdb_id}/episodes/?season={season}"
     logger.info("Fetching episodes for movie %s", imdb_id)
     raw_json = request_json_url(url)
     episodes = parse_json_season_episodes(raw_json)
@@ -806,7 +832,8 @@ def get_all_episodes(imdb_id: str, locale: Optional[str] = None):
     ```
     """
     series_id, lang = normalize_imdb_id(imdb_id, locale)
-    url = f"https://www.imdb.com/{lang}/search/title/?count=250&series=tt{series_id}&sort=release_date,asc"
+    lang_prefix = f"/{lang}" if lang else ""
+    url = f"https://www.imdb.com{lang_prefix}/search/title/?count=250&series=tt{series_id}&sort=release_date,asc"
     logger.info("Fetching bulk episodes for series %s", imdb_id)
     raw_json = request_json_url(url)
     episodes = parse_json_bulked_episodes(raw_json)
