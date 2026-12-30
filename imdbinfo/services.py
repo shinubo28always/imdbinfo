@@ -42,6 +42,8 @@ from .models import (
     Quote,
     Award, CreditRole, MAIN_ROLES,
     ParentalGuideList,
+    Person,
+    InfoSeries,
 )
 from .parsers import (
     parse_json_movie,
@@ -394,6 +396,162 @@ def request_graphql_url(headers, search_term, payload, url) -> Any:
     return data
 
 
+
+def _get_movie_graphql(imdb_id: str, lang: str = "") -> Optional[MovieDetail]:
+    """Fallback: fetch core title details via IMDb GraphQL API when www.imdb.com returns WAF 202/403/405."""
+    full_id = f"tt{imdb_id}"
+    query = """
+    query GetTitleDetail($id: ID!) {
+      title(id: $id) {
+        id
+        titleText { text }
+        originalTitleText { text }
+        titleType { id }
+        releaseYear { year endYear }
+        releaseDate { year month day }
+        runtime { seconds }
+        ratingsSummary { aggregateRating voteCount }
+        genres { genres { text } }
+        plot { plotText { plainText } }
+        primaryImage { url }
+        countriesOfOrigin { countries { id text } }
+        spokenLanguages { spokenLanguages { id text } }
+        certificate { rating }
+        principalCredits {
+          category { id }
+          credits {
+            name {
+              id
+              nameText { text }
+            }
+          }
+        }
+        primaryVideos(first: 1) {
+          edges { node { id } }
+        }
+        episodes {
+          seasons { number }
+        }
+      }
+    }
+    """
+    country_code = _get_country_code_from_lang_locale(lang or None)
+    headers = {
+        "Content-Type": "application/json",
+        "x-imdb-user-country": country_code,
+    }
+    payload = {"query": query, "variables": {"id": full_id}}
+    data = request_graphql_url(headers, full_id, payload, GRAPHQL_URL)
+    title_data = (data.get("data") or {}).get("title")
+    if not title_data:
+        return None
+
+    def _to_person(credit: dict, job: str) -> Optional[Person]:
+        name_obj = credit.get("name") or {}
+        nid = name_obj.get("id") or ""
+        ntext = (name_obj.get("nameText") or {}).get("text") or ""
+        if not nid or not ntext:
+            return None
+        num_id = nid.replace("nm", "")
+        return Person(
+            id=num_id,
+            imdb_id=num_id,
+            imdbId=nid,
+            name=ntext,
+            url=f"https://www.imdb.com/name/{nid}",
+            job=job,
+        )
+
+    directors: List[Person] = []
+    stars: List[Person] = []
+    categories: Dict[str, List[Person]] = {}
+    for group in title_data.get("principalCredits") or []:
+        cat_id = ((group.get("category") or {}).get("id") or "").lower()
+        credits = group.get("credits") or []
+        if cat_id == "director":
+            directors = [p for c in credits if (p := _to_person(c, "Director"))]
+        elif cat_id == "cast":
+            stars = [p for c in credits if (p := _to_person(c, "Cast"))]
+        elif cat_id == "writer":
+            categories["writer"] = [p for c in credits if (p := _to_person(c, "Writer"))]
+        elif cat_id == "producer":
+            categories["producer"] = [p for c in credits if (p := _to_person(c, "Producer"))]
+        elif cat_id == "composer":
+            categories["composer"] = [p for c in credits if (p := _to_person(c, "Composer"))]
+        elif cat_id == "cinematographer":
+            categories["cinematographer"] = [p for c in credits if (p := _to_person(c, "Cinematographer"))]
+
+    rel = title_data.get("releaseDate") or {}
+    release_date = None
+    if rel.get("year"):
+        if rel.get("month") and rel.get("day"):
+            release_date = f"{rel['year']:04d}-{rel['month']:02d}-{rel['day']:02d}"
+        else:
+            release_date = str(rel["year"])
+
+    runtime_sec = (title_data.get("runtime") or {}).get("seconds")
+    duration = int(runtime_sec // 60) if runtime_sec else None
+
+    ry = title_data.get("releaseYear") or {}
+    ratings = title_data.get("ratingsSummary") or {}
+    genres = [g.get("text") for g in ((title_data.get("genres") or {}).get("genres") or []) if g.get("text")]
+    countries_raw = (title_data.get("countriesOfOrigin") or {}).get("countries") or []
+    langs_raw = (title_data.get("spokenLanguages") or {}).get("spokenLanguages") or []
+    plot_text = ((title_data.get("plot") or {}).get("plotText") or {}).get("plainText")
+    cover_url = (title_data.get("primaryImage") or {}).get("url")
+    title_text = (title_data.get("titleText") or {}).get("text") or ""
+    orig_title = (title_data.get("originalTitleText") or {}).get("text")
+    kind = (title_data.get("titleType") or {}).get("id")
+
+    trailers: List[str] = []
+    video_edges = ((title_data.get("primaryVideos") or {}).get("edges") or [])
+    if video_edges:
+        vid = ((video_edges[0].get("node") or {}).get("id") or "")
+        if vid:
+            trailers.append(f"https://www.imdb.com/video/{vid}/")
+
+    info_series = None
+    seasons_raw = ((title_data.get("episodes") or {}).get("seasons") or [])
+    if seasons_raw:
+        display_seasons = [str(s["number"]) for s in seasons_raw if s.get("number") is not None]
+        if display_seasons:
+            display_years = [str(ry["year"])] if ry.get("year") else []
+            if ry.get("endYear"):
+                display_years.append(str(ry["endYear"]))
+            info_series = InfoSeries(display_years=display_years, display_seasons=display_seasons)
+
+    movie_kwargs: Dict[str, Any] = dict(
+        id=imdb_id,
+        imdb_id=imdb_id,
+        imdbId=full_id,
+        title=title_text,
+        title_localized=orig_title,
+        kind=kind,
+        url=f"https://www.imdb.com/title/{full_id}/",
+        cover_url=cover_url,
+        plot=plot_text,
+        release_date=release_date,
+        languages=[l["id"] for l in langs_raw if l.get("id")],
+        languages_text=[l["text"] for l in langs_raw if l.get("text")],
+        mpaa=(title_data.get("certificate") or {}).get("rating"),
+        directors=directors,
+        stars=stars,
+        year=ry.get("year"),
+        year_end=ry.get("endYear"),
+        duration=duration,
+        country_codes=[c["id"] for c in countries_raw if c.get("id")],
+        countries=[c["text"] for c in countries_raw if c.get("text")],
+        rating=ratings.get("aggregateRating"),
+        votes=ratings.get("voteCount"),
+        trailers=trailers,
+        genres=genres,
+        info_series=info_series,
+    )
+    if categories:
+        movie_kwargs["categories"] = categories
+    return MovieDetail(**movie_kwargs)
+
+
 def get_movie(imdb_id: str, locale: Optional[str] = None) -> Optional[MovieDetail]:
     """Fetch detailed information for a movie, TV series, or episode.
 
@@ -448,10 +606,21 @@ def get_movie(imdb_id: str, locale: Optional[str] = None) -> Optional[MovieDetai
     lang_prefix = f"/{lang}" if lang else ""
     url = f"https://www.imdb.com{lang_prefix}/title/tt{imdb_id}/reference"
     logger.info("Fetching movie %s", imdb_id)
-    raw_json = request_json_url(url)
-    movie = parse_json_movie(raw_json)
-    logger.debug("Fetched url %s", url)
-    return movie
+    try:
+        raw_json = request_json_url(url)
+        movie = parse_json_movie(raw_json)
+        logger.debug("Fetched url %s", url)
+        return movie
+    except (HTTPError, WAFError) as exc:
+        if getattr(exc, "status_code", None) in (202, 403, 405, 429):
+            logger.warning(
+                "HTTP %s on %s — falling back to GraphQL API for tt%s",
+                getattr(exc, "status_code", None),
+                url,
+                imdb_id,
+            )
+            return _get_movie_graphql(imdb_id, lang)
+        raise
 
 
 def get_awards(imdb_id: str, locale: Optional[str] = None) -> List[Award]:
